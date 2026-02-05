@@ -1,0 +1,8 @@
+# Composer dependencies
+/vendor
+
+# Environment configuration
+.env
+
+# IDE
+/.idea/
