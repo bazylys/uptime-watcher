@@ -10,7 +10,7 @@ $dotenv = Dotenv::createImmutable(__DIR__);
 $dotenv->load();
 
 $host = (string)($_ENV['HOST'] ?? '');
-$port = (int)($_ENV['PORT'] ?? 80); // allow override from .env
+$port = (int)($_ENV['PORT'] ?? 80);
 $timeoutSec = (float)($_ENV['TIMEOUT_SEC'] ?? 1.0);
 
 $botToken = (string)($_ENV['TG_BOT_TOKEN'] ?? '');
@@ -30,41 +30,27 @@ $stateFile = $stateDir . "/host_state_" . preg_replace('/[^a-zA-Z0-9_.-]/', '_',
 
 function loadState(string $file): array
 {
+    $defaults = [
+        'last_ok' => null,
+        'last_change_at' => null,
+        'last_check_at' => null,
+        'last_method' => null,
+        'last_latency_ms' => null,
+        'last_error' => null,
+        'last_ping_ok' => null,
+        'last_ping_latency_ms' => null,
+    ];
+
     if (!is_file($file)) {
-        return [
-            'last_ok' => null,
-            'last_change_at' => null,
-            'last_check_at' => null,
-            'last_method' => null,
-            'last_latency_ms' => null,
-            'last_error' => null,
-        ];
+        return $defaults;
     }
 
     $data = json_decode((string)file_get_contents($file), true);
-
     if (!is_array($data)) {
-        return [
-            'last_ok' => null,
-            'last_change_at' => null,
-            'last_check_at' => null,
-            'last_method' => null,
-            'last_latency_ms' => null,
-            'last_error' => null,
-        ];
+        return $defaults;
     }
 
-    return array_merge(
-        [
-            'last_ok' => null,
-            'last_change_at' => null,
-            'last_check_at' => null,
-            'last_method' => null,
-            'last_latency_ms' => null,
-            'last_error' => null,
-        ],
-        $data
-    );
+    return array_merge($defaults, $data);
 }
 
 function saveState(string $file, array $state): void
@@ -80,18 +66,25 @@ function checkHostTcp(string $host, int $port, float $timeoutSec): array
 
     if (is_resource($fp)) {
         fclose($fp);
-        return ['ok' => true, 'latency_ms' => $latencyMs, 'error' => null, 'method' => "tcp:{$port}"];
+        return [
+            'ok' => true,
+            'latency_ms' => $latencyMs,
+            'error' => null,
+            'method' => "tcp:{$port}",
+        ];
     }
 
     $err = $errstr ?: ("errno=" . $errno);
-    return ['ok' => false, 'latency_ms' => $latencyMs, 'error' => $err, 'method' => "tcp:{$port}"];
+    return [
+        'ok' => false,
+        'latency_ms' => $latencyMs,
+        'error' => $err,
+        'method' => "tcp:{$port}",
+    ];
 }
 
 function checkHostIcmpPing(string $host, float $timeoutSec): array
 {
-    // Use system ping for ICMP. Works without raw sockets in PHP.
-    // Linux: ping -c 1 -W <seconds> host
-    // Note: On some systems ping may require special permissions (cap_net_raw / setuid).
     $timeoutInt = (int)max(1, ceil($timeoutSec));
 
     $cmd = sprintf(
@@ -108,9 +101,8 @@ function checkHostIcmpPing(string $host, float $timeoutSec): array
 
     if ($exitCode === 0) {
         $out = implode("\n", $output);
-
-        // Try to parse "time=XX ms"
         $parsedLatency = null;
+
         if (preg_match('/time[=<]([\d.]+)\s*ms/i', $out, $m)) {
             $parsedLatency = (float)$m[1];
         }
@@ -169,9 +161,19 @@ function formatLine(array $result, array $state, string $host, int $port, string
     $lastChange = $state['last_change_at'] ?? null;
 
     $line = "[{$now}] {$host}:{$port} {$status} | {$lat}ms | {$method}";
+
+    if (isset($state['last_ping_ok']) && $state['last_ping_ok'] !== null) {
+        $pStatus = $state['last_ping_ok'] ? 'ping:ok' : 'ping:fail';
+        $pLat = $state['last_ping_latency_ms'] !== null
+            ? number_format((float)$state['last_ping_latency_ms'], 1) . "ms"
+            : "n/a";
+        $line .= " | {$pStatus} {$pLat}";
+    }
+
     if ($lastChange) {
         $line .= " | last_change_at={$lastChange}";
     }
+
     if (!$result['ok'] && !empty($result['error'])) {
         $line .= " | error=" . preg_replace('/\s+/', ' ', (string)$result['error']);
     }
@@ -182,18 +184,18 @@ function formatLine(array $result, array $state, string $host, int $port, string
 $state = loadState($stateFile);
 $now = date('c');
 
-// 1) Try ICMP ping
-$result = checkHostIcmpPing($host, $timeoutSec);
+/**
+ * FIX:
+ * - TCP is the primary health signal (reflects port-forwarded service availability).
+ * - ICMP ping is optional and stored only as extra telemetry.
+ */
+$result = checkHostTcp($host, $port, $timeoutSec);
 
-// 2) Fallback to TCP check if ping is not usable (permission, command missing, etc.)
-if ($result['ok'] === false) {
-    // If you want to fallback only on "permission/command" errors, you can filter here.
-    $tcp = checkHostTcp($host, $port, $timeoutSec);
-    // Use TCP result if it succeeds or if ping produced a likely "not available" error.
-    $result = $tcp;
-}
+// Optional: store ICMP ping result for info (does not affect UP/DOWN decision)
+$ping = checkHostIcmpPing($host, $timeoutSec);
+$state['last_ping_ok'] = $ping['ok'];
+$state['last_ping_latency_ms'] = $ping['latency_ms'];
 
-// Update "last check" ALWAYS
 $state['last_check_at'] = $now;
 $state['last_method'] = $result['method'];
 $state['last_latency_ms'] = $result['latency_ms'];
@@ -202,14 +204,17 @@ $state['last_error'] = $result['error'];
 $lastOk = $state['last_ok'];
 
 if ($lastOk === null) {
-    // first run: store initial status and notify once
     $state['last_ok'] = $result['ok'];
     $state['last_change_at'] = $now;
     saveState($stateFile, $state);
 
     echo formatLine($result, $state, $host, $port, $now) . PHP_EOL;
 
-    tgSend($botToken, $chatId, "Monitor started: {$host}:{$port} is " . ($result['ok'] ? "✅ UP" : "🚨 DOWN") . "\nTime: {$now}");
+    tgSend(
+        $botToken,
+        $chatId,
+        "Monitor started: {$host}:{$port} is " . ($result['ok'] ? "✅ UP" : "🚨 DOWN") . "\nTime: {$now}"
+    );
     exit(0);
 }
 
@@ -226,15 +231,20 @@ if ($result['ok'] !== $lastOk) {
         "Latency: " . number_format((float)$result['latency_ms'], 1) . "ms\n" .
         "Time: {$now}";
 
+    if (isset($state['last_ping_ok']) && $state['last_ping_ok'] !== null) {
+        $msg .= "\nPing: " . ($state['last_ping_ok'] ? "ok" : "fail");
+        if ($state['last_ping_latency_ms'] !== null) {
+            $msg .= " (" . number_format((float)$state['last_ping_latency_ms'], 1) . "ms)";
+        }
+    }
+
     if (!$result['ok'] && !empty($result['error'])) {
         $msg .= "\nError: " . (string)$result['error'];
     }
 
     tgSend($botToken, $chatId, $msg);
 } else {
-    // No change: still persist last_check_at
     saveState($stateFile, $state);
-
     echo formatLine($result, $state, $host, $port, $now) . PHP_EOL;
 }
 
